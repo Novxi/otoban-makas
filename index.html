@@ -103,10 +103,11 @@ addEventListener('unhandledrejection',function(e){var m='REJ '+(e.reason&&e.reas
     <div class="opts">
       <div class="opt">Grafik <select id="sQ"><option value="dusuk">Düşük</option><option value="orta">Orta</option><option value="yuksek">Yüksek</option></select></div>
       <div class="opt">Trafik <select id="sDens"><option value="az">Az</option><option value="orta">Orta</option><option value="yogun">Yoğun</option></select></div>
-      <div class="opt">Gece <input type="checkbox" id="cNight"></div>
+      <div class="opt">Saat <select id="sTime"><option value="gunduz">Öğle</option><option value="aksam">Gün batımı</option><option value="gece">Gece</option></select></div>
       <div class="opt">Otomatik gaz <input type="checkbox" id="cAuto"></div>
       <div class="opt">Eğimle sür <input type="checkbox" id="cTilt"></div>
       <div class="opt">Sürüş yardımı <input type="checkbox" id="cAssist"></div>
+      <div class="opt">Hareket bulanıklığı <input type="checkbox" id="cBlur"></div>
     </div>
     <div class="help">
       <b>Klavye:</b> W/↑ gaz · S/↓ fren · A D / ← → direksiyon · Shift nitro · Boşluk el freni · C kamera · R düzelt · H korna · P duraklat<br>
@@ -156,6 +157,10 @@ import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
+import { GTAOPass } from 'three/addons/postprocessing/GTAOPass.js';
+import { Reflector } from 'three/addons/objects/Reflector.js';
+import { RGBELoader } from 'three/addons/loaders/RGBELoader.js';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 
 // ============================================================ yardımcılar
@@ -173,10 +178,10 @@ const fmt = n => Math.round(n).toLocaleString('tr-TR');
 function toast(t, ms = 2200) { const el = $('toast'); el.textContent = t; el.style.opacity = 1; clearTimeout(toast._t); toast._t = setTimeout(() => el.style.opacity = 0, ms); }
 
 // ============================================================ ayarlar
-const SET = Object.assign({ q: isTouch ? 'orta' : 'yuksek', night: false, autoGas: isTouch, tilt: false, dens: 'orta', assist: true, name: '', color: 0 },
+const SET = Object.assign({ q: isTouch ? 'orta' : 'yuksek', night: false, autoGas: isTouch, tilt: false, dens: 'orta', assist: true, blur: true, dusk: false, name: '', color: 0 },
   JSON.parse(localStorage.getItem('om_set') || '{}'));
 const saveSet = () => localStorage.setItem('om_set', JSON.stringify(SET));
-if (TEST) { SET.q = Q.get('q') || 'orta'; SET.night = Q.has('night'); }
+if (TEST) { SET.q = Q.get('q') || 'orta'; SET.night = Q.has('night'); SET.dusk = Q.has('dusk'); }
 const LOW = SET.q === 'dusuk', HIGH = SET.q === 'yuksek';
 
 // ============================================================ yol ölçüleri
@@ -187,6 +192,91 @@ const MED_X = -0.9;                   // orta beton bariyer
 const MIR = x => -1.8 - x;            // karşı yöne ayna
 const OPP_RAIL = MIR(RAIL_R);
 const TILE = 200, NTILES = 7;
+
+// ============================================================ shader altyapısı
+// Ortak GLSL gürültü (periyodik değer gürültüsü + fbm), kendi yazımımız.
+const GLSL_NOISE = `
+float om_h(vec2 p){ p = mod(p, 289.0); return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453); }
+float om_n(vec2 p){ vec2 i = floor(p), f = fract(p); vec2 u = f * f * (3.0 - 2.0 * f);
+  return mix(mix(om_h(i), om_h(i + vec2(1.0, 0.0)), u.x), mix(om_h(i + vec2(0.0, 1.0)), om_h(i + vec2(1.0, 1.0)), u.x), u.y); }
+float om_fbm(vec2 p){ float s = 0.0, a = 0.5; for (int i = 0; i < 4; i++) { s += a * om_n(p); p = p * 2.03 + 17.1; a *= 0.5; } return s / 0.9375; }
+`;
+// Bütün sisli malzemelerin paylaştığı değerler. Float32Array, three'nin uniform kopyalamasında
+// referans olarak kalır; bu yüzden burayı değiştirmek her malzemeyi günceller.
+const FOGU = {
+  fogSunDir: { value: new Float32Array([0, 0.1, -1]) },
+  fogSunCol: { value: new Float32Array([0.4, 0.2, 0.08]) },
+  fogP: { value: new Float32Array([0.012, 0, 4, 0.0005]) }, // yükseklik azalımı, taban y, güneş üssü, yoğunluk
+};
+// Yükseklik sisi + güneşe doğru ışık saçılımı ("hacimsel" sis): three'nin sis parçalarını değiştirir.
+THREE.ShaderChunk.fog_pars_vertex = `#ifdef USE_FOG
+  varying float vFogDepth; varying vec3 vFogWorld;
+#endif`;
+THREE.ShaderChunk.fog_vertex = `#ifdef USE_FOG
+  vFogDepth = - mvPosition.z; vFogWorld = mvPosition.xyz * mat3( viewMatrix );
+#endif`;
+THREE.ShaderChunk.fog_pars_fragment = `#ifdef USE_FOG
+  uniform vec3 fogColor; varying float vFogDepth; varying vec3 vFogWorld;
+  uniform vec3 fogSunDir; uniform vec3 fogSunCol; uniform vec4 fogP;
+  #ifdef FOG_EXP2
+    uniform float fogDensity;
+  #else
+    uniform float fogNear; uniform float fogFar;
+  #endif
+#endif`;
+THREE.ShaderChunk.fog_fragment = `#ifdef USE_FOG
+  #ifdef FOG_EXP2
+    float fogLin = 1.0 - exp( - fogDensity * fogDensity * vFogDepth * vFogDepth );
+  #else
+    float fogLin = smoothstep( fogNear, fogFar, vFogDepth );
+  #endif
+  float fogDist = max( length( vFogWorld ), 0.001 );
+  float fogK = fogP.x, fogY0 = max( cameraPosition.y - fogP.y, 0.0 ), fogDy = vFogWorld.y;
+  float fogHf = abs( fogK * fogDy ) > 0.001 ? ( exp( - fogK * fogY0 ) - exp( - fogK * ( fogY0 + fogDy ) ) ) / ( fogK * fogDy ) : exp( - fogK * fogY0 );
+  fogHf = clamp( fogHf, 0.0, 1.0 );
+  float fogH = 1.0 - exp( - fogP.w * fogDist * fogHf );
+  float fogFactor = 1.0 - ( 1.0 - fogLin * mix( 1.0, fogHf, 0.85 ) ) * ( 1.0 - fogH );
+  float fogSd = max( dot( vFogWorld / fogDist, fogSunDir ), 0.0 );
+  vec3 fogC = fogColor + fogSunCol * pow( fogSd, fogP.z );
+  gl_FragColor.rgb = mix( gl_FragColor.rgb, fogC, clamp( fogFactor, 0.0, 1.0 ) );
+#endif`;
+for (const k of ['basic', 'lambert', 'phong', 'standard', 'physical', 'toon', 'matcap', 'points', 'dashed', 'sprite'])
+  if (THREE.ShaderLib[k]) Object.assign(THREE.ShaderLib[k].uniforms, FOGU);
+const fogUniforms = () => Object.assign(THREE.UniformsUtils.clone(THREE.UniformsLib.fog), FOGU);
+const SHARED = { time: { value: 0 } };
+
+// Malzeme yamaları: fresnel kenar ışığı (boya) ve yüzey altı saçılım (yapraklar).
+function patchMat(m, key, frag, vert, pars) {
+  m.onBeforeCompile = sh => {
+    if (pars) sh.fragmentShader = sh.fragmentShader.replace('#include <common>', '#include <common>\n' + pars);
+    if (vert) {
+      sh.vertexShader = sh.vertexShader.replace('#include <common>', '#include <common>\nvarying vec3 vWP;')
+        .replace('#include <begin_vertex>', '#include <begin_vertex>\n{ vec4 _wp = vec4(transformed, 1.0);\n#ifdef USE_INSTANCING\n_wp = instanceMatrix * _wp;\n#endif\nvWP = (modelMatrix * _wp).xyz; }');
+      sh.fragmentShader = sh.fragmentShader.replace('#include <common>', '#include <common>\nvarying vec3 vWP;\n' + GLSL_NOISE)
+        .replace('#include <color_fragment>', '#include <color_fragment>\n' + vert);
+    }
+    if (frag) sh.fragmentShader = sh.fragmentShader.replace('#include <opaque_fragment>', frag + '\n#include <opaque_fragment>');
+  };
+  m.customProgramCacheKey = () => key;
+  return m;
+}
+const RIM_GLSL = `
+#if NUM_DIR_LIGHTS > 0
+{ float fr = pow(1.0 - saturate(dot(normal, geometryViewDir)), 3.5);
+  float back = saturate(dot(-geometryViewDir, directionalLights[0].direction) * 0.5 + 0.5);
+  vec3 rc = directionalLights[0].color * (0.15 + 0.85 * back * back);
+  #if NUM_HEMI_LIGHTS > 0
+    rc += hemisphereLights[0].skyColor * 0.35;
+  #endif
+  outgoingLight += rc * fr * 0.12; }
+#endif`;
+const SSS_GLSL = `
+#if NUM_DIR_LIGHTS > 0
+{ vec3 sL = directionalLights[0].direction;
+  float back = pow(saturate(dot(geometryViewDir, -sL)), 3.0);
+  float wrapd = saturate((dot(normal, sL) + 0.6) / 1.6);
+  outgoingLight += diffuseColor.rgb * directionalLights[0].color * (back * 0.75 + wrapd * 0.12) * vec3(1.0, 1.08, 0.7); }
+#endif`;
 
 // ============================================================ render
 let renderer;
@@ -201,7 +291,7 @@ renderer.setSize(innerWidth, innerHeight);
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.toneMappingExposure = 0.95;
 renderer.shadowMap.enabled = !LOW;
-renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.shadowMap.type = HIGH ? THREE.VSMShadowMap : THREE.PCFSoftShadowMap;
 document.body.prepend(renderer.domElement);
 const MAXANISO = renderer.capabilities.getMaxAnisotropy();
 
@@ -215,19 +305,86 @@ const dirL = new THREE.DirectionalLight(0xffd6aa, 2.4);
 dirL.castShadow = !LOW;
 dirL.shadow.mapSize.set(HIGH ? 2048 : 1024, HIGH ? 2048 : 1024);
 Object.assign(dirL.shadow.camera, { left: -55, right: 55, top: 55, bottom: -55, near: 1, far: 500 });
-dirL.shadow.bias = -0.0005; dirL.shadow.normalBias = 0.03;
+dirL.shadow.bias = HIGH ? -0.0003 : -0.0005; dirL.shadow.normalBias = 0.03;
+if (HIGH) { dirL.shadow.radius = 7; dirL.shadow.blurSamples = 16; }  // yumuşak (VSM) gölge
 scene.add(dirL, dirL.target);
 const sunDir = new THREE.Vector3(), lightDir = new THREE.Vector3();
 const pmrem = new THREE.PMREMGenerator(renderer);
 let envRT = null;
 
-let composer = null, bloom = null;
+// ---- son işlem: GTAO → god rays → bloom → ACES (OutputPass) → hareket bulanıklığı + renk düzenleme
+const GodRayShader = {
+  uniforms: { tDiffuse: { value: null }, sunPos: { value: new THREE.Vector2(0.5, 0.6) }, strength: { value: 0 }, thresh: { value: 1.4 }, tint: { value: new THREE.Color(1, 0.8, 0.55) }, aspect: { value: 1 } },
+  defines: { SAMPLES: HIGH ? 48 : 24 },
+  vertexShader: `varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
+  fragmentShader: `uniform sampler2D tDiffuse; uniform vec2 sunPos; uniform float strength, thresh, aspect; uniform vec3 tint; varying vec2 vUv;
+  void main(){
+    vec4 base = texture2D(tDiffuse, vUv);
+    if (strength <= 0.001) { gl_FragColor = base; return; }
+    vec2 d = sunPos - vUv; float dist = length(d * vec2(aspect, 1.0));
+    vec2 st = d * (0.92 / float(SAMPLES));
+    vec2 p = vUv + st * fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453);
+    vec3 acc = vec3(0.0); float dec = 1.0;
+    for (int i = 0; i < SAMPLES; i++) {
+      p += st;
+      vec3 s = texture2D(tDiffuse, p).rgb; float l = dot(s, vec3(0.2126, 0.7152, 0.0722));
+      float inb = step(0.0, p.x) * step(p.x, 1.0) * step(0.0, p.y) * step(p.y, 1.0);
+      float near = exp(-length((p - sunPos) * vec2(aspect, 1.0)) * 4.0);
+      acc += min(s, vec3(3.0)) * smoothstep(thresh, thresh * 2.5, l) * near * dec * inb; dec *= 0.97;
+    }
+    acc /= float(SAMPLES);
+    gl_FragColor = vec4(base.rgb + acc * tint * strength * (0.25 + exp(-dist * 3.0)), base.a);
+  }`,
+};
+const FinalShader = {
+  uniforms: { tDiffuse: { value: null }, center: { value: new THREE.Vector2(0.5, 0.5) }, blur: { value: 0 }, aspect: { value: 1 }, time: { value: 0 }, ca: { value: 0.002 },
+    vig: { value: 0.32 }, grain: { value: 0.035 }, sat: { value: 1.1 }, contrast: { value: 1.08 },
+    lift: { value: new THREE.Vector3(0.0, 0.004, 0.012) }, gain: { value: new THREE.Vector3(1.02, 1.0, 0.97) },
+    shadowTint: { value: new THREE.Vector3(-0.012, 0.004, 0.02) }, highTint: { value: new THREE.Vector3(0.025, 0.008, -0.02) } },
+  defines: { BS: HIGH ? 10 : 6 },
+  vertexShader: `varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
+  fragmentShader: `uniform sampler2D tDiffuse; uniform vec2 center; uniform float blur, aspect, time, ca, vig, grain, sat, contrast; uniform vec3 lift, gain, shadowTint, highTint; varying vec2 vUv;
+  float hsh(vec2 p){ return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453); }
+  vec3 tap(vec2 uv, vec2 dc, float k){ return vec3(texture2D(tDiffuse, uv + dc * k).r, texture2D(tDiffuse, uv).g, texture2D(tDiffuse, uv - dc * k).b); }
+  void main(){
+    vec2 dc = vUv - center; float r = length(dc * vec2(aspect, 1.0));
+    vec2 ec = vUv - 0.5; float re = length(ec * vec2(aspect, 1.0));
+    float k = ca * (0.3 + re * 2.0);
+    float m = blur * smoothstep(0.12, 0.8, r);
+    vec3 col;
+    if (m > 0.002) {
+      float j = hsh(gl_FragCoord.xy + fract(time) * 61.0); col = vec3(0.0);
+      for (int i = 0; i < BS; i++) { float t = (float(i) + j) / float(BS); col += tap(center + dc * (1.0 - m * t * 0.11), ec, k); }
+      col /= float(BS);
+    } else col = tap(vUv, ec, k);
+    col = (col - 0.5) * contrast + 0.5;
+    float l = dot(col, vec3(0.2126, 0.7152, 0.0722));
+    col = mix(vec3(l), col, sat);
+    col += shadowTint * (1.0 - smoothstep(0.0, 0.5, l)) + highTint * smoothstep(0.45, 1.0, l);
+    col = col * gain + lift;
+    col *= mix(1.0, smoothstep(1.05, 0.25, re), vig);
+    col += (hsh(gl_FragCoord.xy * 0.73 + time * 13.1) - 0.5) * grain;
+    gl_FragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
+  }`,
+};
+let composer = null, bloom = null, godPass = null, finalPass = null, gtao = null;
 if (!LOW) {
   composer = new EffectComposer(renderer);
   composer.addPass(new RenderPass(scene, camera));
+  if (HIGH) {
+    gtao = new GTAOPass(scene, camera, innerWidth, innerHeight);
+    gtao.blendIntensity = 0.85;
+    gtao.updateGtaoMaterial({ radius: 0.7, distanceExponent: 1.2, thickness: 1.5, scale: 1.1 });
+    gtao.updatePdMaterial({ lumaPhi: 10, depthPhi: 2, normalPhi: 3, radius: 6, rings: 2, samples: 12 });
+    // saydam (ışık konisi, temas gölgesi, yansıma, su) ve parçacıklar AO tamponuna girmesin
+    gtao.overrideVisibility = function () { const c = this._visibilityCache; this.scene.traverse(o => { c.set(o, o.visible); if (o.isPoints || o.isLine || o.isSprite || (o.material && o.material.transparent)) o.visible = false; }); };
+    composer.addPass(gtao);
+  }
+  godPass = new ShaderPass(GodRayShader); composer.addPass(godPass);
   bloom = new UnrealBloomPass(new THREE.Vector2(innerWidth, innerHeight), 0.35, 0.45, 0.88);
   composer.addPass(bloom);
   composer.addPass(new OutputPass());
+  finalPass = new ShaderPass(FinalShader); composer.addPass(finalPass);
 }
 
 // ============================================================ malzemeler
@@ -248,10 +405,16 @@ const MAT = {
   post: Std({ color: 0x8a8d90, metalness: 0.6, roughness: 0.5 }),
   lampHead: Std({ color: 0x222222, emissive: 0xffc777, emissiveIntensity: 0.0 }),
   trunk: Std({ color: 0x4f3622, roughness: 1 }),
-  pine: Std({ color: 0xffffff, roughness: 0.95, flatShading: true }),
-  leaf: Std({ color: 0xffffff, roughness: 0.95, flatShading: true }),
-  hill: Std({ color: 0xffffff, roughness: 1, flatShading: true }),
-  mountain: Std({ color: 0x6a6470, roughness: 1, flatShading: true }),
+  pine: patchMat(Std({ color: 0xffffff, roughness: 0.95, flatShading: true }), 'sss', SSS_GLSL),
+  leaf: patchMat(Std({ color: 0xffffff, roughness: 0.95, flatShading: true }), 'sss', SSS_GLSL),
+  hill: patchMat(Std({ color: 0xffffff, roughness: 1, flatShading: true }), 'hill', SSS_GLSL.replace('0.75', '0.18'),
+    `{ float n1 = om_fbm(vWP.xz * 0.02), n2 = om_n(vWP.xz * 0.15);
+       diffuseColor.rgb *= mix(vec3(0.8, 0.95, 0.65), vec3(1.2, 1.02, 0.72), smoothstep(0.35, 0.7, n1)) * (0.85 + 0.3 * n2); }`),
+  mountain: patchMat(Std({ color: 0x6a6470, roughness: 1, flatShading: true }), 'mtn', null,
+    `{ float n1 = om_fbm(vWP.xz * 0.01 + vWP.y * 0.02);
+       vec3 rock = mix(vec3(0.85, 0.82, 0.8), vec3(1.15, 1.05, 0.95), n1);
+       float snow = smoothstep(150.0, 215.0, vWP.y + (n1 - 0.5) * 70.0);
+       diffuseColor.rgb = mix(diffuseColor.rgb * rock, vec3(1.6, 1.62, 1.7) * (0.75 + 0.25 * n1), snow); }`),
   flame: new THREE.MeshBasicMaterial({ color: 0x6fb8ff, transparent: true, opacity: 0.85, blending: THREE.AdditiveBlending, depthWrite: false }),
 };
 const paintCache = new Map();
@@ -259,6 +422,7 @@ function paintMat(hex) {
   if (paintCache.has(hex)) return paintCache.get(hex);
   const m = LOW ? Std({ color: hex, metalness: 0.45, roughness: 0.35 }) :
     new THREE.MeshPhysicalMaterial({ color: hex, metalness: 0.55, roughness: 0.3, clearcoat: 1, clearcoatRoughness: 0.05 });
+  patchMat(m, 'rim', RIM_GLSL);
   paintCache.set(hex, m); return m;
 }
 const PCOLS = [0xd0142c, 0xffc21a, 0x1f6fff, 0x15171a, 0xf2f2f2, 0xff6a00, 0x19a35a, 0x8a2be2];
@@ -278,31 +442,128 @@ function noise(g, w, h, amt) {
   g.putImageData(id, 0, 0);
 }
 const ROAD_X0 = -1.2, ROAD_X1 = 17.0, ROAD_SPAN = ROAD_X1 - ROAD_X0, ROAD_TLEN = 40;
-const roadTex = canvasTex(1024, 1024, (g, W, H) => {
-  const px = m => (m - ROAD_X0) / ROAD_SPAN * W, py = m => m / ROAD_TLEN * H, pw = m => m / ROAD_SPAN * W;
-  g.fillStyle = '#46484b'; g.fillRect(0, 0, W, H);
-  noise(g, W, H, 30);
-  g.globalAlpha = 0.12; g.fillStyle = '#000';
-  for (let l = 0; l < LANES; l++) { const cx = LANE_X(l); for (const o of [-0.8, 0.8]) g.fillRect(px(cx + o - 0.35), 0, pw(0.7), H); }
-  g.globalAlpha = 1;
-  g.fillStyle = 'rgba(255,255,255,0.06)'; g.fillRect(px(ROAD_W), 0, W - px(ROAD_W), H); g.fillRect(0, 0, px(0), H);
-  // yamalar
-  for (let i = 0; i < 14; i++) { g.fillStyle = `rgba(0,0,0,${rand(0.04, 0.1)})`; g.fillRect(rand(0, W), rand(0, H), rand(20, 120), rand(30, 200)); }
-  g.fillStyle = '#efefe9';
-  g.fillRect(px(0.12), 0, pw(0.2), H);
-  g.fillRect(px(ROAD_W - 0.32), 0, pw(0.2), H);
-  for (let l = 1; l < LANES; l++) { const x = LANE_W * l; for (let k = 0; k < 4; k++) g.fillRect(px(x - 0.075), py(k * 10), pw(0.15), py(4)); }
-});
-roadTex.wrapS = THREE.ClampToEdgeWrapping; roadTex.wrapT = THREE.RepeatWrapping; roadTex.repeat.set(1, TILE / ROAD_TLEN);
-const MAT_ROAD = Std({ map: roadTex, roughness: 0.88, metalness: 0 });
+// Periyodik (dikişsiz) fbm değer gürültüsü: cx×cy hücre, oct oktav.
+function periodicNoise(W, H, cx, cy, oct, seed) {
+  const out = new Float32Array(W * H), R = mulberry(seed);
+  let amp = 1, tot = 0;
+  for (let o = 0; o < oct; o++) {
+    const gx = cx << o, gy = cy << o, lat = new Float32Array(gx * gy);
+    for (let i = 0; i < lat.length; i++) lat[i] = R();
+    for (let y = 0; y < H; y++) {
+      const fy = y / H * gy, iy = fy | 0, ty = fy - iy, sy = ty * ty * (3 - 2 * ty), r0 = (iy % gy) * gx, r1 = ((iy + 1) % gy) * gx, row = y * W;
+      for (let x = 0; x < W; x++) {
+        const fx = x / W * gx, ix = fx | 0, tx = fx - ix, sx = tx * tx * (3 - 2 * tx), x0 = ix % gx, x1 = (ix + 1) % gx;
+        const a = lat[r0 + x0], b = lat[r0 + x1], c = lat[r1 + x0], d = lat[r1 + x1];
+        out[row + x] += amp * ((a + (b - a) * sx) * (1 - sy) + (c + (d - c) * sx) * sy);
+      }
+    }
+    tot += amp; amp *= 0.5;
+  }
+  for (let i = 0; i < out.length; i++) out[i] /= tot;
+  return out;
+}
+// Yükseklik alanından normal haritası (Sobel benzeri merkez farkı); wrapX: yatayda da sar.
+function heightToNormal(hgt, W, H, S, wrapX) {
+  const c = document.createElement('canvas'); c.width = W; c.height = H;
+  const g = c.getContext('2d'), id = g.createImageData(W, H), d = id.data;
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    const xl = wrapX ? (x - 1 + W) % W : Math.max(0, x - 1), xr = wrapX ? (x + 1) % W : Math.min(W - 1, x + 1);
+    const yu = (y - 1 + H) % H, yd = (y + 1) % H;
+    const nx = -(hgt[y * W + xr] - hgt[y * W + xl]) * S, ny = (hgt[yd * W + x] - hgt[yu * W + x]) * S, l = Math.hypot(nx, ny, 1), i = (y * W + x) * 4;
+    d[i] = (nx / l * 0.5 + 0.5) * 255; d[i + 1] = (ny / l * 0.5 + 0.5) * 255; d[i + 2] = (1 / l * 0.5 + 0.5) * 255; d[i + 3] = 255;
+  }
+  g.putImageData(id, 0, 0); return c;
+}
+function grayCanvas(arr, W, H, toByte) {
+  const c = document.createElement('canvas'); c.width = W; c.height = H;
+  const g = c.getContext('2d'), id = g.createImageData(W, H), d = id.data;
+  for (let i = 0; i < W * H; i++) { const v = toByte(arr[i]); d[i * 4] = d[i * 4 + 1] = d[i * 4 + 2] = v; d[i * 4 + 3] = 255; }
+  g.putImageData(id, 0, 0); return c;
+}
+function dataTex(canvas, srgb, wrapS, wrapT) {
+  const t = new THREE.CanvasTexture(canvas); t.colorSpace = srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace; t.anisotropy = MAXANISO;
+  t.wrapS = wrapS; t.wrapT = wrapT; return t;
+}
+// Prosedürel asfalt: renk + yükseklik (normal) + pürüzlülük aynı veriden.
+function makeRoadMaps() {
+  const W = 1024, H = 1024, N = W * H, R = mulberry(9001);
+  const mx = x => ROAD_X0 + (x + 0.5) / W * ROAD_SPAN, my = y => (y + 0.5) / H * ROAD_TLEN;
+  const px = m => Math.round((m - ROAD_X0) / ROAD_SPAN * W), py = m => Math.round(m / ROAD_TLEN * H);
+  const macro = periodicNoise(W, H, 4, 9, 6, 11), fine = periodicNoise(W, H, 48, 105, 2, 23);
+  const col = new Float32Array(N * 3), hgt = new Float32Array(N), rgh = new Float32Array(N);
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    const i = y * W + x, xm = mx(x), m1 = macro[i], f1 = fine[i], gr = R();
+    let v = 66 + (m1 - 0.5) * 30 + (f1 - 0.5) * 22 + (gr - 0.5) * 24;
+    let h = f1 * 0.7 + gr * 0.5, r = 0.84 + (m1 - 0.5) * 0.14;
+    if (gr > 0.975) { v += 28 + R() * 40; h += 0.6; r -= 0.1; }            // açık renk mıcır
+    let tr = 0;                                                             // teker izi: koyu + cilalı
+    for (let l = 0; l < LANES; l++) for (const o of [-0.82, 0.82]) { const q = (xm - LANE_X(l) - o) / 0.34; tr = Math.max(tr, Math.exp(-q * q)); }
+    v -= 11 * tr; r -= 0.24 * tr; h = h * (1 - 0.55 * tr);
+    if (xm > ROAD_W || xm < 0) { v += 7; r += 0.04; }                       // emniyet şeridi
+    if (xm > ROAD_W + 0.15 && xm < ROAD_W + 0.65 && (my(y) * 3.3) % 1 < 0.45) h -= 1.1;  // titreşim bandı
+    const ed = Math.min(xm - ROAD_X0, ROAD_X1 - xm); v *= 1 - 0.32 * Math.exp(-ed / 0.38);  // bariyer dibi AO
+    col[i * 3] = v; col[i * 3 + 1] = v + 1.5; col[i * 3 + 2] = v + 4; hgt[i] = h; rgh[i] = r;
+  }
+  const paint = (i, dv, dh, rr, mix = 1) => { col[i * 3] += dv * mix; col[i * 3 + 1] += dv * mix; col[i * 3 + 2] += dv * mix; hgt[i] += dh * mix; if (rr !== null) rgh[i] = lerp(rgh[i], rr, mix); };
+  // tamir yamaları (sızdırmaz kenarlı)
+  for (let k = 0; k < 7; k++) {
+    const x0 = Math.floor(R() * W * 0.8), w = 40 + Math.floor(R() * 170), y0 = Math.floor(R() * H), hh = 40 + Math.floor(R() * 240), dv = -6 - R() * 12;
+    for (let y = y0; y < y0 + hh; y++) for (let x = x0; x < Math.min(W, x0 + w); x++) {
+      const i = (y % H) * W + x, edge = x - x0 < 3 || x0 + w - x < 3 || y - y0 < 2 || y0 + hh - y < 2;
+      if (edge) paint(i, -18, -0.9, 0.7); else { paint(i, dv, 0, null); hgt[i] *= 0.6; rgh[i] -= 0.05; }
+    }
+  }
+  // çatlaklar (rastgele yürüyüş, V'de sarar)
+  for (let k = 0; k < 34; k++) {
+    let x = R() * W, y = R() * H, a = R() < 0.6 ? Math.PI / 2 + (R() - 0.5) * 0.6 : R() * 6.28;
+    const steps = 60 + Math.floor(R() * 380), wd = R() < 0.3 ? 2 : 1;
+    for (let s = 0; s < steps; s++) {
+      a += (R() - 0.5) * 0.7; x += Math.cos(a) * 1.4; y += Math.sin(a) * 1.4;
+      if (x < 1 || x > W - 2) break;
+      for (let o = 0; o < wd; o++) { const i = (((y | 0) % H + H) % H) * W + ((x | 0) + o); paint(i, -30, -1.4, 0.95); }
+      if (R() < 0.02) { const b = a + (R() < 0.5 ? 1 : -1) * (0.8 + R()); let bx = x, by = y; for (let t = 0; t < 30; t++) { bx += Math.cos(b) * 1.4; by += Math.sin(b) * 1.4; if (bx < 1 || bx > W - 2) break; paint((((by | 0) % H + H) % H) * W + (bx | 0), -24, -1.1, 0.95); } }
+    }
+  }
+  // yağ lekeleri (şerit ortasında, parlak)
+  for (let k = 0; k < 12; k++) {
+    const cx = px(LANE_X(Math.floor(R() * LANES)) + (R() - 0.5) * 0.6), cy = Math.floor(R() * H), rx = 14 + R() * 30, ry = 10 + R() * 26;
+    for (let y = -ry * 1.4; y < ry * 1.4; y++) for (let x = -rx * 1.4; x < rx * 1.4; x++) {
+      const xx = cx + (x | 0); if (xx < 0 || xx >= W) continue;
+      const i = ((((cy + y) | 0) % H + H) % H) * W + xx, q = (x / rx) ** 2 + (y / ry) ** 2 + (fine[i] - 0.5) * 1.2;
+      if (q < 1) paint(i, -16 * (1 - q), 0, 0.38, 1 - q * 0.6);
+    }
+  }
+  // yol çizgileri (aşınmış boya, hafif kabarık)
+  const stripe = (x0m, x1m, y0, y1) => { for (let y = y0; y < y1; y++) for (let x = px(x0m); x < px(x1m); x++) { const i = (y % H) * W + x, wear = fine[i] * 0.5 + macro[i] * 0.5; if (wear < 0.27) continue; const a = clamp((wear - 0.27) * 6, 0, 1); col[i * 3] = lerp(col[i * 3], 236, a); col[i * 3 + 1] = lerp(col[i * 3 + 1], 236, a); col[i * 3 + 2] = lerp(col[i * 3 + 2], 228, a); hgt[i] += 1.2 * a; rgh[i] = lerp(rgh[i], 0.62, a); } };
+  stripe(0.12, 0.32, 0, H); stripe(ROAD_W - 0.32, ROAD_W - 0.12, 0, H);
+  for (let l = 1; l < LANES; l++) for (let k = 0; k < 4; k++) stripe(LANE_W * l - 0.075, LANE_W * l + 0.075, py(k * 10), py(k * 10 + 4));
+  // tuvallere dök
+  const cc = document.createElement('canvas'); cc.width = W; cc.height = H;
+  const g = cc.getContext('2d'), id = g.createImageData(W, H), d = id.data;
+  for (let i = 0; i < N; i++) { d[i * 4] = col[i * 3]; d[i * 4 + 1] = col[i * 3 + 1]; d[i * 4 + 2] = col[i * 3 + 2]; d[i * 4 + 3] = 255; }
+  g.putImageData(id, 0, 0);
+  const CW = THREE.ClampToEdgeWrapping, RW = THREE.RepeatWrapping;
+  const map = dataTex(cc, true, CW, RW), nrm = dataTex(heightToNormal(hgt, W, H, 1.6, false), false, CW, RW), rough = dataTex(grayCanvas(rgh, W, H, v => clamp(v, 0.05, 1) * 255), false, CW, RW);
+  for (const t of [map, nrm, rough]) t.repeat.set(1, TILE / ROAD_TLEN);
+  return { map, nrm, rough };
+}
+const ROADM = makeRoadMaps();
+const roadTex = ROADM.map;
+const MAT_ROAD = Std({ map: ROADM.map, normalMap: ROADM.nrm, normalScale: new THREE.Vector2(0.9, 0.9), roughnessMap: ROADM.rough, roughness: 1, metalness: 0 });
+// çim: prosedürel renk + normal; dünya uzayında büyük ölçekli renk oynaması (döşeme tekrarını gizler)
+const GRASS_N = periodicNoise(256, 256, 8, 8, 5, 77);
 const grassTex = canvasTex(256, 256, (g, W, H) => {
   g.fillStyle = '#6b6f36'; g.fillRect(0, 0, W, H);
   for (let i = 0; i < 2600; i++) { const v = rand(-1, 1); g.fillStyle = v > 0 ? `rgba(140,140,60,${rand(0.1, 0.35)})` : `rgba(40,60,25,${rand(0.1, 0.35)})`; g.fillRect(rand(0, W), rand(0, H), rand(1, 5), rand(1, 5)); }
   noise(g, W, H, 18);
 }, true);
+const grassH = new Float32Array(256 * 256); for (let i = 0; i < grassH.length; i++) grassH[i] = GRASS_N[i] * 1.5 + Math.random() * 0.8;
+const grassNrm = dataTex(heightToNormal(grassH, 256, 256, 1.2, true), false, THREE.RepeatWrapping, THREE.RepeatWrapping);
 const GROUND_REP = 24;
-grassTex.repeat.set(4000 / GROUND_REP, 4000 / GROUND_REP);
-const MAT_GRASS = Std({ map: grassTex, roughness: 1 });
+grassTex.repeat.set(4000 / GROUND_REP, 4000 / GROUND_REP); grassNrm.repeat.copy(grassTex.repeat);
+const MAT_GRASS = patchMat(Std({ map: grassTex, normalMap: grassNrm, normalScale: new THREE.Vector2(0.8, 0.8), roughness: 1 }), 'grass', null,
+  `{ float n1 = om_fbm(vWP.xz * 0.011), n2 = om_fbm(vWP.xz * 0.06 + 3.0), n3 = om_n(vWP.xz * 0.45);
+     diffuseColor.rgb *= mix(vec3(0.78, 0.96, 0.62), vec3(1.22, 1.04, 0.7), smoothstep(0.38, 0.68, n1)) * (0.8 + 0.38 * n2) * (0.9 + 0.18 * n3); }`);
 const poolTex = canvasTex(128, 128, (g, W, H) => {
   const gr = g.createRadialGradient(W / 2, H / 2, 0, W / 2, H / 2, W / 2);
   gr.addColorStop(0, 'rgba(255,200,130,0.9)'); gr.addColorStop(0.5, 'rgba(255,170,90,0.35)'); gr.addColorStop(1, 'rgba(255,150,70,0)');
@@ -316,6 +577,91 @@ const signTex = SIGNS.map(([a, b]) => canvasTex(512, 200, (g, W, H) => {
   g.fillStyle = '#fff'; g.font = 'bold 64px Arial, sans-serif'; g.textBaseline = 'middle';
   g.fillText(a, 34, 66); g.font = 'bold 54px Arial, sans-serif'; g.fillText(b, 34, 142);
 }));
+
+// ============================================================ efekt malzemeleri
+// Temas gölgesi (araç altı ortam kapanması): yuvarlatılmış dikdörtgen, kenara doğru yumuşar.
+const aoTex = (() => {
+  const W = 64, H = 128, c = document.createElement('canvas'); c.width = W; c.height = H;
+  const g = c.getContext('2d'), id = g.createImageData(W, H), d = id.data;
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    const u = Math.abs((x + 0.5) / W * 2 - 1), v = Math.abs((y + 0.5) / H * 2 - 1);
+    const qx = Math.max(u - 0.55, 0) / 0.45, qy = Math.max(v - 0.75, 0) / 0.25, r = Math.min(1, Math.hypot(qx, qy));
+    const a = Math.pow(1 - r, 1.6) * 255, i = (y * W + x) * 4; d[i] = d[i + 1] = d[i + 2] = a; d[i + 3] = 255;
+  }
+  g.putImageData(id, 0, 0); const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.NoColorSpace; return t;
+})();
+const MAT_AO = new THREE.MeshBasicMaterial({ color: 0x000000, alphaMap: aoTex, transparent: true, opacity: 0.62, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -4 });
+const G_AO = new THREE.PlaneGeometry(1, 1); G_AO.rotateX(-Math.PI / 2);
+function addAO(parent, W, L) { const m = new THREE.Mesh(G_AO, MAT_AO); m.scale.set(W + 0.75, 1, L + 1.0); m.position.y = 0.035; m.renderOrder = 1; parent.add(m); return m; }
+// Hacimsel ışık konisi (sokak lambası, far huzmesi): kenarda ve uçta yumuşayan toplamalı koni.
+function beamMat(color, inten, far) {
+  return new THREE.ShaderMaterial({
+    uniforms: { color: { value: new THREE.Color(color) }, inten: { value: inten }, far: { value: far } },
+    vertexShader: `varying float vY; varying vec3 vN; varying vec3 vV; varying float vD;
+    void main(){ vec4 p = vec4(position, 1.0); mat3 nm = mat3(1.0);
+      #ifdef USE_INSTANCING
+        p = instanceMatrix * p; nm = mat3(instanceMatrix);
+      #endif
+      vec4 mv = modelViewMatrix * p; vN = normalize(normalMatrix * nm * normal); vV = normalize(-mv.xyz); vY = uv.y; vD = -mv.z;
+      gl_Position = projectionMatrix * mv; }`,
+    fragmentShader: `uniform vec3 color; uniform float inten, far; varying float vY; varying vec3 vN; varying vec3 vV; varying float vD;
+    void main(){ float e = pow(abs(dot(normalize(vN), normalize(vV))), 1.6);
+      float a = inten * e * mix(0.04, 1.0, pow(vY, 1.8)) * (1.0 - smoothstep(far * 0.4, far, vD)) * smoothstep(0.5, 4.0, vD);
+      gl_FragColor = vec4(color * a, 1.0); }`,
+    transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide,
+  });
+}
+const MAT_LCONE = beamMat(0xffc27a, 0.0, 420), MAT_BEAM = beamMat(0xfff0d8, 0.0, 160), MAT_PBEAM = beamMat(0xfff4e0, 0.0, 120);
+// far huzmesi: dar ucu farda (orijin), geniş ucu ileride (-z), hafif aşağı eğik
+const G_BEAM = new THREE.CylinderGeometry(0.55, 3.4, 26, 14, 1, true); G_BEAM.rotateX(Math.PI / 2); G_BEAM.translate(0, 0, -13); G_BEAM.rotateX(-0.06);
+const G_LCONE = new THREE.CylinderGeometry(0.28, 4.6, 9.8, 16, 1, true); G_LCONE.translate(0, -4.9, 0);
+// Su: dalga normali, fresnel yansıma, güneş parıltısı, göl tabanında hareketli kostikler, kıyı köpüğü.
+const MAT_WATER = new THREE.ShaderMaterial({
+  uniforms: Object.assign(fogUniforms(), { time: SHARED.time, uDeep: { value: new THREE.Color(0x0b2a33) }, uShallow: { value: new THREE.Color(0x2f6f6a) }, uBed: { value: new THREE.Color(0x8a7a55) },
+    uSky: { value: new THREE.Color(0.6, 0.55, 0.6) }, uSun: { value: 1 }, uSunCol: { value: new THREE.Color(1, 0.8, 0.6) }, uSunDir: { value: new THREE.Vector3(0, 0.2, -1) }, uIter: { value: LOW ? 0 : 1 } }),
+  vertexShader: `varying vec2 vP; varying vec3 vW;
+  #include <fog_pars_vertex>
+  void main(){ vP = uv * 2.0 - 1.0; vec4 wp = modelMatrix * vec4(position, 1.0); vW = wp.xyz; vec4 mvPosition = viewMatrix * wp; gl_Position = projectionMatrix * mvPosition;
+  #include <fog_vertex>
+  }`,
+  fragmentShader: `uniform float time, uSun, uIter; uniform vec3 uDeep, uShallow, uBed, uSky, uSunCol, uSunDir; varying vec2 vP; varying vec3 vW;
+  #include <fog_pars_fragment>
+  ${GLSL_NOISE}
+  vec2 om_h2(vec2 p){ p = mod(p, 289.0); return fract(sin(vec2(dot(p, vec2(127.1, 311.7)), dot(p, vec2(269.5, 183.3)))) * 43758.5453); }
+  float caustLayer(vec2 p, float t){
+    vec2 i = floor(p), f = fract(p); float d1 = 8.0, d2 = 8.0;
+    for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
+      vec2 g = vec2(float(x), float(y)), o = om_h2(i + g); o = 0.5 + 0.42 * sin(t * 0.8 + 6.2831 * o);
+      float d = length(g + o - f); if (d < d1) { d2 = d1; d1 = d; } else if (d < d2) d2 = d;
+    }
+    return pow(1.0 - smoothstep(0.0, 0.2, d2 - d1), 2.2);
+  }
+  float caust(vec2 p, float t){ float a = caustLayer(p, t); if (uIter < 0.5) return a * 0.6; float b = caustLayer(p * 1.41 + 4.7, t * 1.27); return min(a * b * 1.8 + (a + b) * 0.18, 1.6); }
+  float waves(vec2 p, float t){ return om_n(p * 0.35 + vec2(t * 0.25, t * 0.11)) * 0.6 + om_n(p * 0.95 - vec2(t * 0.31, -t * 0.2)) * 0.3 + om_n(p * 2.3 + t * 0.55) * 0.12; }
+  void main(){
+    float rr = length(vP) + (om_fbm(vW.xz * 0.06) - 0.5) * 0.3;
+    if (rr > 1.0) discard;
+    float depth = smoothstep(0.97, 0.3, rr);
+    vec2 q = vW.xz; float e = 0.35, h0 = waves(q, time);
+    vec3 N = normalize(vec3(-(waves(q + vec2(e, 0.0), time) - h0) / e * 0.55, 1.0, -(waves(q + vec2(0.0, e), time) - h0) / e * 0.55));
+    vec3 V = normalize(cameraPosition - vW);
+    float fres = 0.02 + 0.98 * pow(1.0 - max(dot(N, V), 0.0), 5.0);
+    vec2 bp = q + N.xz * (0.6 + depth * 2.5);
+    float c = caust(bp * 0.32, time) * (1.0 - depth * 0.8);
+    vec3 bed = uBed * (0.65 + 0.35 * om_n(bp * 0.4)) * (0.6 + 0.4 * uSun) + uSunCol * c * 1.4 * uSun;
+    vec3 under = mix(bed, uDeep, depth * 0.92); under = mix(under, uShallow, 0.22 * (1.0 - depth));
+    vec3 R = reflect(-V, N);
+    vec3 sky = uSky * (0.75 + 0.45 * clamp(R.y, 0.0, 1.0));
+    float spec = pow(max(dot(R, uSunDir), 0.0), 180.0) * 8.0 * uSun;
+    vec3 col = mix(under, sky, fres) + uSunCol * spec;
+    float foam = smoothstep(0.84, 0.97, rr) * (0.55 + 0.45 * sin(time * 1.6 + rr * 38.0 + om_n(q * 0.5) * 6.0));
+    col = mix(col, vec3(0.85, 0.88, 0.86) * (0.5 + 0.5 * uSun), foam * 0.4);
+    gl_FragColor = vec4(col, smoothstep(1.0, 0.95, rr));
+    #include <fog_fragment>
+  }`,
+  transparent: true, fog: true,
+});
+const G_LAKE = new THREE.CircleGeometry(1, 48); G_LAKE.rotateX(-Math.PI / 2);
 
 // ============================================================ geometri yardımcıları
 const ni = g => g.index ? g.toNonIndexed() : g;
@@ -426,6 +772,9 @@ function makeVehicle(type, color, color2) {
   add('glass', MAT.glass, true); add('dark', MAT.dark, false); add('chrome', MAT.chrome, false); add('head', MAT.head, false);
   u.tail = add('tail', MAT.tailOff, false); u.blL = add('blL', MAT.blOff, false); u.blR = add('blR', MAT.blOff, false);
   u.type = type;
+  const info = TINFO[type]; addAO(g, info.W, info.L);
+  const hy = DEFS[type] ? DEFS[type].hy : 1.0;
+  u.beam = new THREE.Mesh(G_BEAM, MAT_BEAM); u.beam.position.set(0, hy, -info.L / 2 - 0.05); u.beam.scale.set(info.W / 1.9, 1, 1); u.beam.visible = false; g.add(u.beam);
   return g;
 }
 const vPool = {}; for (const t of TYPES) vPool[t] = [];
@@ -459,6 +808,8 @@ function makePlayerCar(color, withRotWheels) {
   // nitro alevi
   const fg = new THREE.ConeGeometry(0.09, 0.9, 10); fg.rotateX(-Math.PI / 2); fg.translate(0, 0, 0.45);
   u.flames = [-0.45, 0.45].map(x => { const m = new THREE.Mesh(fg, MAT.flame); m.position.set(x, 0.32, 2.3); m.visible = false; body.add(m); return m; });
+  addAO(root, d.W, d.L);
+  u.beam = new THREE.Mesh(G_BEAM, withRotWheels ? MAT_PBEAM : MAT_BEAM); u.beam.position.set(0, d.hy, -2.3); u.beam.visible = false; body.add(u.beam);
   return root;
 }
 
@@ -488,7 +839,9 @@ const IN = {
   lamp: inst(G_LAMP, MAT.post, NTILES * LAMPS, !LOW),
   lhead: inst(G_LHEAD, MAT.lampHead, NTILES * LAMPS, false),
   pool: inst(G_POOL, MAT_POOL, NTILES * LAMPS * 2, false),
+  cone: inst(G_LCONE, MAT_LCONE, NTILES * LAMPS * 2, false),
 };
+IN.cone.visible = false;
 IN.hill.receiveShadow = true;
 const tmpO = new THREE.Object3D(), tmpC = new THREE.Color();
 
@@ -514,8 +867,9 @@ function makeTile(slot) {
   for (const x of [MED_X, RAIL_R + 3, OPP_RAIL - 3]) for (const z of [-3.5, 3.5]) { const p = new THREE.Mesh(boxG(1.1, 7.3, 1.1, x, 3.65, z), MAT.concrete); p.castShadow = !LOW; bridge.add(p); }
   for (const x of [-52, 50]) bridge.add(new THREE.Mesh(boxG(14, 8.4, 16, x, 4.2, 0), MAT.concrete));
   g.add(bridge);
+  const lake = new THREE.Mesh(G_LAKE, MAT_WATER); lake.visible = false; g.add(lake);
   scene.add(g);
-  return { g, gantry, bridge, slot, idx: null };
+  return { g, gantry, bridge, lake, slot, idx: null };
 }
 const tiles = []; for (let i = 0; i < NTILES; i++) tiles.push(makeTile(i));
 
@@ -528,23 +882,34 @@ function placeTile(t, n) {
   if (t.gantry.visible) { t.gantry.userData.mats[0].map = signTex[Math.floor(hash1(n) * signTex.length)]; t.gantry.userData.mats[1].map = signTex[Math.floor(hash1(n + 3) * signTex.length)]; t.gantry.userData.mats.forEach(m => m.needsUpdate = true); }
   const side = () => R() < 0.5 ? 1 : -1;
   const sideX = (sd, d) => sd > 0 ? RAIL_R + d : OPP_RAIL - d;
+  // göl (bazı döşemelerde, yolun bir yanında)
+  const hl = hash1(n * 7 + 1), lk = t.lake;
+  lk.visible = n > 0 && hl < 0.3 && !t.bridge.visible;
+  let lkx = 0, lkz = 0, lrx = 0, lrz = 0;
+  if (lk.visible) {
+    const sd = hash1(n + 11) < 0.5 ? 1 : -1; lrx = 18 + hash1(n + 12) * 22; lrz = 30 + hash1(n + 13) * 45;
+    lkx = sideX(sd, 6 + lrx + hash1(n + 14) * 14); lkz = -TILE * (0.25 + hash1(n + 15) * 0.5);
+    lk.position.set(lkx, 0.03, lkz); lk.scale.set(lrx, 1, lrz); lk.rotation.y = 0;
+    lkz = z0 + lk.position.z;
+  }
+  const inLake = (x, z) => lk.visible && ((x - lkx) / (lrx + 5)) ** 2 + ((z - lkz) / (lrz + 5)) ** 2 < 1;
   let tk = s * (SLOT.pine + SLOT.leaf);
   const season = hash1(n + 5);
   for (let i = 0; i < SLOT.pine; i++) {
-    const sd = side(), x = sideX(sd, 7 + Math.pow(R(), 1.5) * 85), z = z0 - R() * TILE, sc = 0.7 + R() * 0.9;
+    const sd = side(), x = sideX(sd, 7 + Math.pow(R(), 1.5) * 85), z = z0 - R() * TILE, sc0 = 0.7 + R() * 0.9, sc = inLake(x, z) ? 0.0001 : sc0;
     tmpO.position.set(x, 0, z); tmpO.rotation.set(0, R() * 6.28, 0); tmpO.scale.set(sc, sc * (0.8 + R() * 0.5), sc); tmpO.updateMatrix();
     IN.pine.setMatrixAt(s * SLOT.pine + i, tmpO.matrix); IN.trunk.setMatrixAt(tk++, tmpO.matrix);
     tmpC.setHSL(0.26 + R() * 0.06, 0.35 + R() * 0.2, 0.17 + R() * 0.08); IN.pine.setColorAt(s * SLOT.pine + i, tmpC);
   }
   for (let i = 0; i < SLOT.leaf; i++) {
-    const sd = side(), x = sideX(sd, 8 + Math.pow(R(), 1.3) * 90), z = z0 - R() * TILE, sc = 0.6 + R() * 0.8;
+    const sd = side(), x = sideX(sd, 8 + Math.pow(R(), 1.3) * 90), z = z0 - R() * TILE, sc0 = 0.6 + R() * 0.8, sc = inLake(x, z) ? 0.0001 : sc0;
     tmpO.position.set(x, 0, z); tmpO.rotation.set(0, R() * 6.28, 0); tmpO.scale.set(sc, sc * (0.9 + R() * 0.3), sc); tmpO.updateMatrix();
     IN.leaf.setMatrixAt(s * SLOT.leaf + i, tmpO.matrix); IN.trunk.setMatrixAt(tk++, tmpO.matrix);
     tmpC.setHSL(0.13 + R() * 0.12 + season * 0.04, 0.4 + R() * 0.25, 0.22 + R() * 0.1); IN.leaf.setColorAt(s * SLOT.leaf + i, tmpC);
   }
   for (let i = 0; i < SLOT.hills; i++) {
-    const sd = side(), x = sideX(sd, 70 + R() * 240), z = z0 - R() * TILE, sx = 30 + R() * 70;
-    tmpO.position.set(x, 0, z); tmpO.rotation.set(0, R() * 6.28, 0); tmpO.scale.set(sx, 8 + R() * 22, sx * (0.6 + R() * 0.8)); tmpO.updateMatrix();
+    const sd = side(), sx = 30 + R() * 70, sz = sx * (0.6 + R() * 0.8), x = sideX(sd, 14 + Math.max(sx, sz) + R() * 200), z = z0 - R() * TILE;
+    tmpO.position.set(x, 0, z); tmpO.rotation.set(0, R() * 6.28, 0); tmpO.scale.set(sx, 8 + R() * 22, sz); tmpO.updateMatrix();
     IN.hill.setMatrixAt(s * SLOT.hills + i, tmpO.matrix);
     tmpC.setHSL(0.17 + R() * 0.06, 0.3, 0.2 + R() * 0.08); IN.hill.setColorAt(s * SLOT.hills + i, tmpC);
   }
@@ -558,6 +923,8 @@ function placeTile(t, n) {
     tmpO.position.set(MED_X, 0.85, z); tmpO.updateMatrix(); IN.lamp.setMatrixAt(s * LAMPS + i, tmpO.matrix); IN.lhead.setMatrixAt(s * LAMPS + i, tmpO.matrix);
     tmpO.position.set(MED_X + 3.6, 0.04, z); tmpO.updateMatrix(); IN.pool.setMatrixAt(s * LAMPS * 2 + i * 2, tmpO.matrix);
     tmpO.position.set(MED_X - 3.6, 0.04, z); tmpO.updateMatrix(); IN.pool.setMatrixAt(s * LAMPS * 2 + i * 2 + 1, tmpO.matrix);
+    tmpO.position.set(MED_X + 3.35, 10.72, z); tmpO.updateMatrix(); IN.cone.setMatrixAt(s * LAMPS * 2 + i * 2, tmpO.matrix);
+    tmpO.position.set(MED_X - 3.35, 10.72, z); tmpO.updateMatrix(); IN.cone.setMatrixAt(s * LAMPS * 2 + i * 2 + 1, tmpO.matrix);
   }
   for (const k in IN) { IN[k].instanceMatrix.needsUpdate = true; if (IN[k].instanceColor) IN[k].instanceColor.needsUpdate = true; }
 }
@@ -584,8 +951,29 @@ function setTime(night) {
   if (night) es.add(new THREE.HemisphereLight(0x223355, 0x050608, 1));
   if (envRT) envRT.dispose(); envRT = pmrem.fromScene(es, 0.02); scene.environment = envRT.texture;
   scene.environmentIntensity = night ? 0.35 : 1;
+  scene.background = null; sky.visible = true; scene.backgroundRotation.set(0, 0, 0); scene.environmentRotation.set(0, 0, 0);
   scene.fog.color.set(night ? 0x070b16 : 0xcf9e7c);
-  scene.fog.near = night ? 60 : 160; scene.fog.far = night ? 700 : 1250;
+  scene.fog.near = night ? 50 : 90; scene.fog.far = night ? 700 : 1300;
+  NIGHT = night;
+  FOGU.fogSunDir.value.set([sunDir.x, sunDir.y, sunDir.z]);
+  FOGU.fogSunCol.value.set(night ? [0, 0, 0] : [0.22, 0.1, 0.03]);
+  FOGU.fogP.value.set(night ? [0.02, 0, 8, 0.0011] : [0.012, 0, 10, 0.00035]);
+  POST.god = night ? 0 : HIGH ? 0.55 : 0.45;
+  if (godPass) godPass.uniforms.thresh.value = 1.2;
+  if (finalPass) {
+    const f = finalPass.uniforms;
+    f.sat.value = night ? 1.04 : 1.12; f.contrast.value = night ? 1.1 : 1.06; f.vig.value = night ? 0.42 : 0.3; f.grain.value = night ? 0.045 : 0.03;
+    f.shadowTint.value.set(night ? -0.01 : -0.012, night ? 0.002 : 0.004, night ? 0.03 : 0.02);
+    f.highTint.value.set(night ? 0.03 : 0.025, night ? 0.012 : 0.008, night ? -0.025 : -0.02);
+  }
+  IN.cone.visible = night; MAT_LCONE.uniforms.inten.value = night ? 0.09 : 0;
+  MAT_BEAM.uniforms.inten.value = night ? 0.035 : 0; MAT_PBEAM.uniforms.inten.value = night ? 0.05 : 0;
+  MAT_AO.opacity = night ? 0.45 : 0.62;
+  MAT_SMOKE.uniforms.uLight.value.setRGB(night ? 0.22 : 0.95, night ? 0.24 : 0.93, night ? 0.3 : 0.9);
+  MAT_MOT.color.set(night ? 0xc8ff6a : 0xffe2b0); MAT_MOT.size = night ? 0.14 : 0.07; MAT_MOT.opacity = night ? 0.6 : 0.35;
+  if (mirror) { mirror.material.uniforms.opacity.value = night ? 0.2 : 0.08; mirror.material.uniforms.wet.value = night ? 0.6 : 0.3; }
+  const wu = MAT_WATER.uniforms; wu.uSun.value = night ? 0.12 : 1; wu.uSunDir.value.copy(sunDir);
+  wu.uSky.value.set(night ? 0x0c1424 : 0xd8a890); wu.uSunCol.value.set(night ? 0x8090b0 : 0xffc890);
   hemi.color.set(night ? 0x5a6a9a : 0xbcd0ff); hemi.groundColor.set(night ? 0x0b0b10 : 0x5a4a35); hemi.intensity = night ? 0.35 : 0.9;
   dirL.color.set(night ? 0x9fb3ff : 0xffd2a4); dirL.intensity = night ? 0.25 : 2.5;
   MAT.head.emissiveIntensity = night ? 6 : 1.2;
@@ -593,10 +981,82 @@ function setTime(night) {
   MAT.lampHead.emissiveIntensity = night ? 9 : 0;
   MAT_POOL.opacity = night ? 0.55 : 0;
   MAT.mountain.color.set(night ? 0x141826 : 0x6c6672);
-  renderer.toneMappingExposure = night ? 1.05 : 0.95;
+  renderer.toneMappingExposure = night ? 1.05 : 0.88;
   if (bloom) { bloom.strength = night ? 0.85 : 0.32; bloom.threshold = night ? 0.55 : 0.9; bloom.radius = night ? 0.55 : 0.4; }
   headSpot.intensity = night ? 900 : 0;
   tiles.forEach(t => t.gantry.userData.mats.forEach(m => m.emissiveIntensity = night ? 0.7 : 0.12));
+  applyHDRI(night);
+}
+// HDRI gökyüzü (Poly Haven, CC0). Yüklenene kadar ya da yüklenemezse Sky shader'ı kalır.
+// Güneşi HDRI'deki en parlak pikselden bulur, gökyüzünü güneş yolun sol önüne gelecek şekilde döndürür,
+// sis rengini ufuk bandından alır (uzak zemin gökyüzüne dikişsiz karışır).
+const HDRI = { day: 'kloofendal_48d_partly_cloudy_puresky', dusk: 'qwantani_dusk_2_puresky', night: 'qwantani_night_puresky' };
+const HDR = {};
+if (Q.get('hdri')) HDRI.day = Q.get('hdri');
+function loadHDRI(key) {
+  if (HDR[key]) return HDR[key];
+  return HDR[key] = new Promise((res, rej) => new RGBELoader().load(`https://dl.polyhaven.org/file/ph-assets/HDRIs/hdr/1k/${HDRI[key]}_1k.hdr`, tex => {
+    try {
+      tex.mapping = THREE.EquirectangularReflectionMapping;
+      const { data, width: W, height: H } = tex.image, f = THREE.DataUtils.fromHalfFloat;
+      const L = i => f(data[i]) * 0.2126 + f(data[i + 1]) * 0.7152 + f(data[i + 2]) * 0.0722;
+      let best = -1, bi = 0;
+      for (let r = 0; r < H / 2; r++) for (let c = 0; c < W; c++) { const l = L((r * W + c) * 4); if (l > best) { best = l; bi = r * W + c; } }
+      const dirOf = (r, c) => { const ph = ((c + 0.5) / W - 0.5) * 2 * Math.PI, la = (0.5 - (r + 0.5) / H) * Math.PI; return [Math.cos(ph) * Math.cos(la), Math.sin(la), Math.sin(ph) * Math.cos(la)]; };
+      const sr = Math.floor(bi / W), sc = bi % W, d = dirOf(sr, sc);
+      const sunC = [0, 0, 0]; for (let dy = -2; dy <= 2; dy++) for (let dx = -2; dx <= 2; dx++) { const i = (clamp(sr + dy, 0, H - 1) * W + (sc + dx + W) % W) * 4; sunC[0] += f(data[i]); sunC[1] += f(data[i + 1]); sunC[2] += f(data[i + 2]); }
+      const mxc = Math.max(...sunC) || 1;
+      // ufuk bandı: güneşe dönük ve sırtı dönük ortalamalar
+      const away = [0, 0, 0], tow = [0, 0, 0]; let na = 0, nt = 0;
+      const phS = Math.atan2(d[2], d[0]);
+      for (let r = Math.floor(H * 0.455); r < Math.floor(H * 0.5); r++) for (let c = 0; c < W; c++) {
+        const i = (r * W + c) * 4, ph = ((c + 0.5) / W - 0.5) * 2 * Math.PI, cd = Math.cos(ph - phS), px = [f(data[i]), f(data[i + 1]), f(data[i + 2])];
+        if (cd < -0.2) { away[0] += px[0]; away[1] += px[1]; away[2] += px[2]; na++; } else if (cd > 0.8) { tow[0] += px[0]; tow[1] += px[1]; tow[2] += px[2]; nt++; }
+      }
+      for (let k = 0; k < 3; k++) { away[k] /= Math.max(1, na); tow[k] /= Math.max(1, nt); }
+      // güneş diskinin aşırı değerlerini kırp (bloom'un ekranı yakmaması için), yönü yukarıda zaten bulundu
+      const CAP = 24, th = THREE.DataUtils.toHalfFloat;
+      for (let i = 0; i < W * H * 4; i += 4) { const l = L(i); if (l > CAP) { const k = CAP / l; data[i] = th(f(data[i]) * k); data[i + 1] = th(f(data[i + 1]) * k); data[i + 2] = th(f(data[i + 2]) * k); } }
+      tex.needsUpdate = true;
+      const want = THREE.MathUtils.degToRad({ day: 235, dusk: 222, night: 150 }[key]);
+      const theta = best > 2 ? want - Math.atan2(d[0], d[2]) : 0;
+      const c = Math.cos(theta), s = Math.sin(theta);
+      const sunW = new THREE.Vector3(c * d[0] + s * d[2], d[1], -s * d[0] + c * d[2]).normalize();
+      const env = pmrem.fromEquirectangular(tex);
+      window.__hdr = { key, theta: +theta.toFixed(3), best: +best.toFixed(1), sr, sc, d: d.map(v => +v.toFixed(3)), sunW: sunW.toArray().map(v => +v.toFixed(3)), away: away.map(v => +v.toFixed(2)), tow: tow.map(v => +v.toFixed(2)) };
+      res({ tex, env, theta, sunW, sunL: best, sunCol: sunC.map(v => v / mxc), away, tow });
+    } catch (e) { rej(e); }
+  }, undefined, rej));
+}
+function applyHDRI(night) {
+  if (Q.has('nohdri')) return;
+  if (Q.has('nopost') && composer) { bloom.enabled = false; POST.god = 0; finalPass.enabled = false; }
+  const key = night ? 'night' : SET.dusk ? 'dusk' : 'day';
+  loadHDRI(key).then(h => {
+    if (NIGHT !== night || (!night && (SET.dusk ? 'dusk' : 'day') !== key)) return;
+    const bgI = night ? 0.07 : 0.9;
+    scene.background = h.tex; scene.backgroundIntensity = bgI; sky.visible = false;
+    scene.environment = h.env.texture; scene.environmentIntensity = night ? 0.25 : 0.85;
+    scene.backgroundRotation.set(0, h.theta, 0); scene.environmentRotation.set(0, h.theta, 0);
+    if (h.sunL > 2) {
+      sunDir.copy(h.sunW);
+      const el = Math.max(Math.asin(clamp(h.sunW.y, -1, 1)), THREE.MathUtils.degToRad(night ? 35 : 22)), az = Math.atan2(h.sunW.x, h.sunW.z);
+      lightDir.setFromSphericalCoords(1, Math.PI / 2 - el, az);
+      if (!night) dirL.color.setRGB(h.sunCol[0], h.sunCol[1], h.sunCol[2]).lerp(new THREE.Color(1, 0.92, 0.82), 0.35);
+    }
+    const lum = v => v[0] * 0.2126 + v[1] * 0.7152 + v[2] * 0.0722;
+    const a = h.away.map(v => v * bgI), t = h.tow.map(v => v * bgI);
+    scene.fog.color.setRGB(a[0], a[1], a[2]);
+    FOGU.fogSunDir.value.set([sunDir.x, sunDir.y, sunDir.z]);
+    const la = Math.max(0.05, lum(a)), ex = t.map((v, k) => Math.max(0, v - a[k])), lx = lum(ex), sc = lx > la * 0.6 ? la * 0.6 / lx : 1;
+    FOGU.fogSunCol.value.set(night ? [0, 0, 0] : ex.map(v => v * sc * 0.7));
+    if (godPass) godPass.uniforms.thresh.value = Math.max(0.8, lum(t) * 1.6);
+    hemi.intensity = night ? 0.25 : 0.45;
+    if (bloom) { bloom.threshold = night ? 0.8 : Math.max(3.5, lum(t) * 0.45); bloom.strength = night ? 0.7 : 0.3; }
+    const wu = MAT_WATER.uniforms; wu.uSky.value.setRGB((a[0] + t[0]) / 2, (a[1] + t[1]) / 2, (a[2] + t[2]) / 2); wu.uSunDir.value.copy(sunDir);
+    HDRI.on = key;
+    POST.god = night ? 0 : (HIGH ? 0.55 : 0.45) * (key === 'dusk' ? 1.3 : 1);
+  }).catch(e => { console.warn('HDRI yüklenemedi, Sky kullanılıyor', e); });
 }
 
 // ============================================================ oyuncu
@@ -684,6 +1144,7 @@ function hitWall(nx) {
     wx -= 1.25 * vn * nx; wz *= 1 - Math.min(0.35, Math.abs(vn) * 0.035);
     setWorldVel(wx, wz); me.r *= 0.4; me.h *= 0.75;
     if (Math.abs(vn) > 5) crash(Math.abs(vn), 'BARİYER!'); else if (Math.abs(vn) > 0.6) SND.burst('scrape', -nx);
+    if (Math.abs(vn) > 1.5) smokeBurst(me.x - nx * PHW, 0.3, me.z, Math.min(8, 2 + Math.abs(vn)), false);
     sparks(me.x - nx * PHW, 0.5, me.z, 10 + Math.abs(vn) * 3);
   }
 }
@@ -718,6 +1179,7 @@ function crash(j, label) {
   me.crashT = 1.0; me.shake = Math.min(1, 0.3 + j * 0.04);
   if (me.pend > 0) pop('KOMBO YANDI −' + fmt(me.pend), 'red'); else pop(label, 'red');
   me.pend = 0; me.combo = 0; me.comboT = 0;
+  smokeBurst(me.x, 0.4, me.z, 16, false);
   SND.burst('crash');
   if (navigator.vibrate) navigator.vibrate(120);
 }
@@ -743,6 +1205,172 @@ function updateSparks(dt) {
     if (spkLife[i] <= 0) spkPos[i * 3 + 1] = -100;
   }
   spkGeo.attributes.position.needsUpdate = true;
+}
+
+// ============================================================ efektler: duman, hız çizgileri, toz, yansıma, son işlem
+let NIGHT = false;
+// lastik dumanı / toz (yumuşak, büyüyen, sisle karışan parçacıklar)
+const SMK = LOW ? 70 : HIGH ? 260 : 160;
+const smkPos = new Float32Array(SMK * 3), smkVel = new Float32Array(SMK * 3), smkDat = new Float32Array(SMK * 3), smkCol = new Float32Array(SMK * 3), smkAge = new Float32Array(SMK), smkLife = new Float32Array(SMK);
+const smkGeo = new THREE.BufferGeometry();
+smkGeo.setAttribute('position', new THREE.BufferAttribute(smkPos, 3).setUsage(THREE.DynamicDrawUsage));
+smkGeo.setAttribute('aData', new THREE.BufferAttribute(smkDat, 3).setUsage(THREE.DynamicDrawUsage));
+smkGeo.setAttribute('aCol', new THREE.BufferAttribute(smkCol, 3));
+const MAT_SMOKE = new THREE.ShaderMaterial({
+  uniforms: Object.assign(fogUniforms(), { uScale: { value: 400 }, uLight: { value: new THREE.Color(1, 1, 1) } }),
+  vertexShader: `attribute vec3 aData; attribute vec3 aCol; uniform float uScale; varying float vA; varying vec3 vC;
+  #include <fog_pars_vertex>
+  void main(){ vec4 mvPosition = modelViewMatrix * vec4(position, 1.0); gl_Position = projectionMatrix * mvPosition;
+    float t = aData.x; gl_PointSize = aData.y * (0.45 + t * 2.2) * uScale / max(-mvPosition.z, 0.5);
+    vA = aData.z * smoothstep(0.0, 0.06, t) * (1.0 - t); vC = aCol;
+    #include <fog_vertex>
+  }`,
+  fragmentShader: `uniform vec3 uLight; varying float vA; varying vec3 vC;
+  #include <fog_pars_fragment>
+  void main(){ vec2 p = gl_PointCoord * 2.0 - 1.0; float d = dot(p, p); if (d > 1.0) discard;
+    float a = (1.0 - d) * (1.0 - d) * vA; if (a < 0.004) discard;
+    gl_FragColor = vec4(vC * uLight * (0.88 - 0.14 * p.y), a);
+    #include <fog_fragment>
+  }`,
+  transparent: true, depthWrite: false, fog: true,
+});
+const smkPts = new THREE.Points(smkGeo, MAT_SMOKE); smkPts.frustumCulled = false; scene.add(smkPts);
+for (let i = 0; i < SMK; i++) smkPos[i * 3 + 1] = -1000;
+let smkNext = 0;
+function emitSmoke(x, y, z, vx, vy, vz, size, alpha, life, r, g, b) {
+  const i = smkNext; smkNext = (smkNext + 1) % SMK;
+  smkPos[i * 3] = x; smkPos[i * 3 + 1] = y; smkPos[i * 3 + 2] = z; smkVel[i * 3] = vx; smkVel[i * 3 + 1] = vy; smkVel[i * 3 + 2] = vz;
+  smkDat[i * 3] = 0; smkDat[i * 3 + 1] = size; smkDat[i * 3 + 2] = alpha; smkCol[i * 3] = r; smkCol[i * 3 + 1] = g; smkCol[i * 3 + 2] = b;
+  smkAge[i] = 0; smkLife[i] = life;
+}
+function smokeBurst(x, y, z, n, dark) {
+  const [wx, wz] = worldVel();
+  for (let k = 0; k < n; k++) { const c = dark ? rand(0.25, 0.4) : rand(0.7, 0.85); emitSmoke(x + rand(-0.6, 0.6), y + rand(0, 0.5), z + rand(-0.6, 0.6), wx * 0.3 + rand(-2, 2), rand(0.6, 2), wz * 0.3 + rand(-2, 2), rand(1.2, 2.2), rand(0.35, 0.6), rand(1.4, 2.6), c, c, c * 1.02); }
+}
+// hız çizgileri (180+ km/sa)
+const STK = LOW ? 0 : HIGH ? 90 : 55;
+const stkPos = new Float32Array(STK * 6), stkCol = new Float32Array(STK * 6), stkP = new Float32Array(STK * 3);
+const stkGeo = new THREE.BufferGeometry();
+stkGeo.setAttribute('position', new THREE.BufferAttribute(stkPos, 3).setUsage(THREE.DynamicDrawUsage)); stkGeo.setAttribute('color', new THREE.BufferAttribute(stkCol, 3));
+for (let i = 0; i < STK; i++) { stkCol.set([1, 1, 1, 0, 0, 0], i * 6); stkP[i * 3 + 1] = -1000; }
+const MAT_STK = new THREE.LineBasicMaterial({ vertexColors: true, transparent: true, opacity: 0, blending: THREE.AdditiveBlending, depthWrite: false, fog: false });
+const stkLines = new THREE.LineSegments(stkGeo, MAT_STK); stkLines.frustumCulled = false; scene.add(stkLines);
+// havada süzülen toz (gündüz) / ateş böceği (gece)
+const MOT = LOW ? 0 : 160, motPos = new Float32Array(MOT * 3), motGeo = new THREE.BufferGeometry();
+motGeo.setAttribute('position', new THREE.BufferAttribute(motPos, 3).setUsage(THREE.DynamicDrawUsage));
+const dotTex = canvasTex(32, 32, (g, W) => { const gr = g.createRadialGradient(W / 2, W / 2, 0, W / 2, W / 2, W / 2); gr.addColorStop(0, 'rgba(255,255,255,1)'); gr.addColorStop(0.4, 'rgba(255,255,255,0.35)'); gr.addColorStop(1, 'rgba(255,255,255,0)'); g.fillStyle = gr; g.fillRect(0, 0, W, W); });
+const MAT_MOT = new THREE.PointsMaterial({ map: dotTex, size: 0.09, color: 0xffe2b0, transparent: true, opacity: 0.4, blending: THREE.AdditiveBlending, depthWrite: false, fog: false });
+const motPts = new THREE.Points(motGeo, MAT_MOT); motPts.frustumCulled = false; scene.add(motPts);
+for (let i = 0; i < MOT; i++) { motPos[i * 3] = rand(-40, 40); motPos[i * 3 + 1] = rand(0.3, 8); motPos[i * 3 + 2] = rand(-80, 20); }
+let smkAcc = 0;
+function updateFX(dt) {
+  const fx = Math.sin(me.h), fz = -Math.cos(me.h), rx = Math.cos(me.h), rz = Math.sin(me.h);
+  const [wx, wz] = worldVel();
+  // lastik dumanı: kayma, el freni, patinaj, sert fren
+  let k = clamp((me.slip - 0.22) * 2.4, 0, 1.2) + (me.hand && me.vx > 8 ? 0.7 : 0) + (me.thr > 0.9 && me.vx > 0.3 && me.vx < 7 ? 0.45 : 0) + (me.brk > 0.6 && me.vx > 25 ? 0.12 : 0);
+  if (STATE !== 'play') k = 0;
+  smkAcc += k * dt * (LOW ? 30 : 60);
+  while (smkAcc >= 1) {
+    smkAcc -= 1;
+    for (const sd of [-1, 1]) {
+      const px = me.x - fx * 1.32 + rx * sd * 0.82, pz = me.z - fz * 1.32 + rz * sd * 0.82, c = rand(0.78, 0.9);
+      emitSmoke(px + rand(-0.15, 0.15), 0.3, pz + rand(-0.15, 0.15), wx * 0.22 + rx * sd * rand(0.3, 1.2), rand(0.4, 1.3), wz * 0.22 + rz * sd * rand(0.3, 1.2), rand(1.4, 2.4), Math.min(0.7, 0.3 + k * 0.35), rand(1.5, 2.8), c, c, c * 1.03);
+    }
+  }
+  for (let i = 0; i < SMK; i++) {
+    if (smkDat[i * 3 + 2] <= 0 && smkPos[i * 3 + 1] < -999) continue;
+    smkAge[i] += dt; const t = smkAge[i] / smkLife[i];
+    if (t >= 1) { smkPos[i * 3 + 1] = -1000; smkDat[i * 3 + 2] = 0; continue; }
+    const dmp = Math.exp(-1.7 * dt);
+    smkVel[i * 3] *= dmp; smkVel[i * 3 + 2] *= dmp; smkVel[i * 3 + 1] = smkVel[i * 3 + 1] * dmp + 0.35 * dt;
+    smkPos[i * 3] += smkVel[i * 3] * dt; smkPos[i * 3 + 1] += smkVel[i * 3 + 1] * dt; smkPos[i * 3 + 2] += smkVel[i * 3 + 2] * dt; smkDat[i * 3] = t;
+  }
+  smkGeo.attributes.position.needsUpdate = true; smkGeo.attributes.aData.needsUpdate = true; smkGeo.attributes.aCol.needsUpdate = true;
+  MAT_SMOKE.uniforms.uScale.value = renderer.domElement.height / (2 * Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2));
+  // hız çizgileri
+  if (STK) {
+    const kmh = me.vx * 3.6, op = STATE === 'play' ? clamp((kmh - 175) / 110, 0, 0.55) + (me.nitroOn ? 0.25 : 0) : 0;
+    MAT_STK.opacity = op; stkLines.visible = op > 0.01;
+    if (stkLines.visible) {
+      const len = Math.max(1.5, me.vx * 0.07), cx = camera.position.x, cz = camera.position.z;
+      for (let i = 0; i < STK; i++) {
+        let px = stkP[i * 3], py = stkP[i * 3 + 1], pz = stkP[i * 3 + 2];
+        const along = (px - cx) * fx + (pz - cz) * fz;
+        if (py < -999 || along < -3 || along > 140) {
+          const a = rand(0, 6.283), r = rand(2.8, 14), d = rand(20, 130);
+          px = cx + fx * d + rx * Math.cos(a) * r; pz = cz + fz * d + rz * Math.cos(a) * r; py = clamp(camera.position.y + Math.sin(a) * r * 0.5, 0.2, 9);
+          stkP[i * 3] = px; stkP[i * 3 + 1] = py; stkP[i * 3 + 2] = pz;
+        }
+        stkPos.set([px, py, pz, px + fx * len, py, pz + fz * len], i * 6);
+      }
+      stkGeo.attributes.position.needsUpdate = true;
+    }
+  }
+  // toz / ateş böceği
+  if (MOT) {
+    const cx = camera.position.x, cz = camera.position.z, tt = SHARED.time.value;
+    for (let i = 0; i < MOT; i++) {
+      let x = motPos[i * 3], y = motPos[i * 3 + 1], z = motPos[i * 3 + 2];
+      x += Math.sin(tt * 0.7 + i) * 0.15 * dt; y += Math.cos(tt * 0.5 + i * 1.7) * 0.1 * dt; z += Math.sin(tt * 0.4 + i * 2.3) * 0.15 * dt;
+      if (x - cx > 40) x -= 80; else if (x - cx < -40) x += 80;
+      if (z - cz > 40) z -= 80; else if (z - cz < -40) z += 80;
+      if (NIGHT && Math.abs(x - MED_X) < RAIL_R + 1.5) x = cx + (x < MED_X ? -1 : 1) * (RAIL_R + 2 + Math.random() * 20);
+      motPos[i * 3] = x; motPos[i * 3 + 1] = y; motPos[i * 3 + 2] = z;
+    }
+    motGeo.attributes.position.needsUpdate = true;
+    if (NIGHT) MAT_MOT.opacity = 0.55 + Math.sin(tt * 3.1) * 0.25;
+  }
+}
+// düzlemsel yansıma (yüksek): ıslak lekelerde güçlenen, fresnel'li, hafif dalgalı yol yansıması
+let mirror = null;
+if (HIGH) {
+  const MirrorShader = {
+    name: 'YolYansima',
+    uniforms: { color: { value: null }, tDiffuse: { value: null }, textureMatrix: { value: null }, opacity: { value: 0.1 }, wet: { value: 0.32 } },
+    vertexShader: `uniform mat4 textureMatrix; varying vec4 vUv; varying vec3 vW;
+    void main(){ vUv = textureMatrix * vec4(position, 1.0); vW = (modelMatrix * vec4(position, 1.0)).xyz; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
+    fragmentShader: `uniform vec3 color; uniform sampler2D tDiffuse; uniform float opacity, wet; varying vec4 vUv; varying vec3 vW;
+    ${GLSL_NOISE}
+    void main(){
+      float pt = smoothstep(0.5, 0.75, om_fbm(vW.xz * 0.04));
+      float rip = om_n(vW.xz * 2.6) - 0.5;
+      vec4 uv = vUv; uv.xy += vec2(rip * 0.01, rip * 0.03) * uv.w * (1.0 - pt * 0.8);
+      vec3 c = texture2DProj(tDiffuse, uv).rgb;
+      vec3 V = normalize(cameraPosition - vW);
+      float fres = 0.04 + 0.96 * pow(1.0 - clamp(V.y, 0.0, 1.0), 5.0);
+      float d = length(cameraPosition.xz - vW.xz), fade = 1.0 - smoothstep(110.0, 380.0, d);
+      gl_FragColor = vec4(c * color, clamp(mix(opacity, wet, pt), 0.0, 1.0) * fres * fade);
+      #include <tonemapping_fragment>
+      #include <colorspace_fragment>
+    }`,
+  };
+  const pr = Math.min(devicePixelRatio, 2) * 0.5;
+  mirror = new Reflector(new THREE.PlaneGeometry(RAIL_R - OPP_RAIL, 700), { color: 0xffffff, textureWidth: Math.round(innerWidth * pr), textureHeight: Math.round(innerHeight * pr), clipBias: 0.002, multisample: 0, shader: MirrorShader });
+  mirror.rotation.x = -Math.PI / 2; mirror.position.set((RAIL_R + OPP_RAIL) / 2, 0.016, 0);
+  mirror.material.transparent = true; mirror.material.depthWrite = false; mirror.renderOrder = 0;
+  scene.add(mirror);
+}
+// son işlem değerleri (her kare)
+const _pv = new THREE.Vector3(), _pf = new THREE.Vector3();
+const POST = { god: 0, blur: 0 };
+function updatePost(dt) {
+  if (!composer) return;
+  const asp = camera.aspect, gu = godPass.uniforms, fu = finalPass.uniforms;
+  camera.updateMatrixWorld();
+  camera.getWorldDirection(_pf);
+  const facing = _pf.dot(sunDir);
+  _pv.copy(camera.position).addScaledVector(sunDir, 1000).project(camera);
+  const off = Math.max(Math.abs(_pv.x), Math.abs(_pv.y));
+  const g = facing > 0 ? POST.god * clamp((facing - 0.05) / 0.35, 0, 1) * clamp((2.3 - off) / 1.1, 0, 1) : 0;
+  gu.strength.value = g; gu.sunPos.value.set(_pv.x * 0.5 + 0.5, _pv.y * 0.5 + 0.5); gu.aspect.value = asp;
+  godPass.enabled = g > 0.002;
+  const fx = Math.sin(me.h), fz = -Math.cos(me.h);
+  _pv.set(me.x + fx * 300, 1.2, me.z + fz * 300).project(camera);
+  fu.center.value.set(clamp(_pv.x * 0.5 + 0.5, 0.1, 0.9), clamp(_pv.y * 0.5 + 0.5, 0.1, 0.9));
+  const kmh = Math.max(0, me.vx * 3.6);
+  const tgt = SET.blur && STATE === 'play' ? clamp((kmh - 110) / 170, 0, 1) * 0.8 + (me.nitroOn ? 0.35 : 0) + me.shake * 0.6 : 0;
+  POST.blur = lerp(POST.blur, tgt, 1 - Math.exp(-dt * 4));
+  fu.blur.value = POST.blur; fu.time.value = SHARED.time.value; fu.aspect.value = asp; fu.ca.value = 0.0012 + POST.blur * 0.0035;
 }
 
 // ============================================================ trafik
@@ -897,6 +1525,7 @@ function updateOpp(dt) {
     if (o.s < me.s - 120) { o.s = me.s + rand(700, 1200); }
     o.mesh.position.set(MIR(LANE_X(o.lane)), 0, -o.s);
     o.mesh.userData.tail.material = MAT.tailOff;
+    o.mesh.userData.beam.visible = NIGHT;
   }
 }
 
@@ -1148,6 +1777,7 @@ function updateRemotes(dt) {
     p.mesh.position.set(p.dx, 0, -p.ds); p.mesh.rotation.y = -p.dh;
     p.mesh.userData.tail.material = p.b ? MAT.tailOn : MAT.tailOff;
     p.mesh.userData.flames.forEach(f => { f.visible = !!p.n; f.scale.setScalar(0.8 + Math.random() * 0.5); });
+    p.mesh.userData.beam.visible = NIGHT;
     for (const w of p.mesh.userData.wheels) { if (w.front) w.steer.rotation.y = -(p.st || 0); w.spin.rotation.x -= p.v / 0.34 * dt; }
   }
 }
@@ -1200,6 +1830,9 @@ function updateVisuals(dt) {
   for (const w of u.wheels) { w.spin.rotation.x = me.spin; if (w.front) w.steer.rotation.y = -me.delta; }
   u.tail.material = me.brk > 0 && me.vx > 0.5 ? MAT.tailOn : MAT.tailOff;
   u.flames.forEach(f => { f.visible = me.nitroOn; f.scale.set(1, 1, 0.7 + Math.random() * 0.7); });
+  u.beam.visible = NIGHT && camMode !== 2;
+  SHARED.time.value += dt;
+  if (mirror) mirror.position.z = me.z - 250;
   const hz = me.crashT > 0 && blinkOn;
   u.blL.material = u.blR.material = hz ? MAT.blOn : MAT.blOff;
   // trafik
@@ -1209,6 +1842,7 @@ function updateVisuals(dt) {
     m.position.set(c.x + (c.pushX || 0), 0, -c.s); m.rotation.y = -(c.h || 0);
     const ud = m.userData;
     ud.tail.material = c.brake ? MAT.tailOn : MAT.tailOff;
+    ud.beam.visible = NIGHT;
     const bl = c.blink;
     ud.blL.material = (bl === -1 || bl === 2) && blinkOn ? MAT.blOn : MAT.blOff;
     ud.blR.material = (bl === 1 || bl === 2) && blinkOn ? MAT.blOn : MAT.blOff;
@@ -1315,10 +1949,12 @@ function buildMenu() {
   PCOLS.forEach((c, i) => { const b = document.createElement('button'); b.style.background = '#' + c.toString(16).padStart(6, '0'); if (i === SET.color) b.classList.add('on'); b.onclick = () => { SET.color = i; saveSet(); [...cs.children].forEach(x => x.classList.remove('on')); b.classList.add('on'); setPlayerLook(); }; cs.appendChild(b); });
   $('sQ').value = SET.q; $('sQ').onchange = e => { SET.q = e.target.value; saveSet(); location.reload(); };
   $('sDens').value = SET.dens; $('sDens').onchange = e => { SET.dens = e.target.value; saveSet(); };
-  $('cNight').checked = SET.night; $('cNight').onchange = e => { SET.night = e.target.checked; saveSet(); setTime(SET.night); };
+  $('sTime').value = SET.night ? 'gece' : SET.dusk ? 'aksam' : 'gunduz';
+  $('sTime').onchange = e => { SET.night = e.target.value === 'gece'; SET.dusk = e.target.value === 'aksam'; saveSet(); setTime(SET.night); };
   $('cAuto').checked = SET.autoGas; $('cAuto').onchange = e => { SET.autoGas = e.target.checked; saveSet(); };
   $('cTilt').checked = SET.tilt; $('cTilt').onchange = e => { SET.tilt = e.target.checked; saveSet(); if (SET.tilt) enableTilt(); };
   $('cAssist').checked = SET.assist; $('cAssist').onchange = e => { SET.assist = e.target.checked; saveSet(); };
+  $('cBlur').checked = SET.blur; $('cBlur').onchange = e => { SET.blur = e.target.checked; saveSet(); };
   const msg = t => $('msg').textContent = t || '';
   $('bSolo').onclick = () => { netClose(); startGame('solo'); };
   $('bHost').onclick = () => { netClose(); msg('Oda açılıyor…'); SND.init(); hostRoom(err => { if (err) return msg(err); msg(''); startGame('host'); toast('Oda kodu: ' + NET.code + ' — arkadaşına gönder', 4000); }); };
@@ -1360,10 +1996,10 @@ function frame(now, manual, noRender) {
     for (const c of TR) collideBody(c.x + (c.pushX || 0), -c.s, c.h || 0, c.W / 2, c.L / 2, Math.sin(c.h || 0) * c.v, -Math.cos(c.h || 0) * c.v, c.mass, NET.mode === 'client' ? null : c);
     for (const p of NET.remotes.values()) if (p.ds !== undefined) collideBody(p.dx, -p.ds, p.dh, PHW, PHL, Math.sin(p.h) * p.v, -Math.cos(p.h) * p.v, CAR.m, null);
     if (STATE === 'play') { nearMissCheck(); scoring(dt); netTick(dt); }
-    updateGear(dt); updateOpp(dt); updateRemotes(dt); updateSparks(dt);
+    updateGear(dt); updateOpp(dt); updateRemotes(dt); updateSparks(dt); updateFX(dt);
     SND.update(me.rpm, me.shiftT > 0 ? 0.15 : me.thr, Math.abs(me.vx), me.slip + (me.brk && me.vx > 15 ? 0.2 : 0), me.nitroOn);
   }
-  updateVisuals(dt); updateCamera(dt); if (STATE !== 'menu') updateHUD(dt);
+  updateVisuals(dt); updateCamera(dt); updatePost(dt); if (STATE !== 'menu') updateHUD(dt);
   if (noRender) return;
   if (composer) composer.render(); else renderer.render(scene, camera);
 }
@@ -1377,13 +2013,13 @@ else requestAnimationFrame(frame);
 if (TEST) {
   startGame('solo');
   const until = +(Q.get('ms') || 9000); const chk = () => { if (SIMT < until) return setTimeout(chk, 50);
-    if (Q.get('pose')) { const [px, ps, ph] = Q.get('pose').split(',').map(Number); me.x = px; me.z = -ps; me.h = ph; me.vx = 0; me.vy = 0; me.r = 0; camH = ph; updateVisuals(0.016); updateCamera(0.5); }
+    if (Q.get('pose')) { const [px, ps, ph] = Q.get('pose').split(',').map(Number); me.x = px; me.z = -ps; me.h = ph; me.vx = 0; me.vy = 0; me.r = 0; camH = ph; updateVisuals(0.016); updateCamera(0.5); updatePost(0.5); if (Q.has('smoke')) { for (let k = 0; k < 6; k++) { me.slip = 1; me.vx = 12; updateFX(0.05); } me.vx = 0; smokeBurst(me.x + 2, 0.4, me.z + 3, 10, false); } }
     if (composer) composer.render(); else renderer.render(scene, camera);
     const gl = renderer.getContext(), px = new Uint8Array(4 * 16); let lum = 0;
     for (let k = 0; k < 16; k++) { gl.readPixels(Math.floor(renderer.domElement.width * (k % 4 + 0.5) / 4), Math.floor(renderer.domElement.height * (Math.floor(k / 4) + 0.5) / 4), 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px.subarray(k * 4, k * 4 + 4)); }
     for (let k = 0; k < 64; k += 4) lum += px[k] + px[k + 1] + px[k + 2];
     const i = renderer.info.render;
-    const out = { ok: true, fps: Math.round(fps), traffic: TR.length, kmh: Math.round(me.vx * 3.6), s: Math.round(me.s), x: +me.x.toFixed(2), score: Math.round(me.score), pend: me.pend, nearMiss: me.nm, calls: i.calls, tris: i.triangles, lum: Math.round(lum / 48), trace: TRACE.join(' '), cam: camera.position.toArray().map(v => +v.toFixed(1)), errs: window.__errs };
+    const out = { ok: true, fps: Math.round(fps), traffic: TR.length, kmh: Math.round(me.vx * 3.6), s: Math.round(me.s), x: +me.x.toFixed(2), score: Math.round(me.score), pend: me.pend, nearMiss: me.nm, calls: i.calls, tris: i.triangles, lum: Math.round(lum / 48), trace: TRACE.join(' '), cam: camera.position.toArray().map(v => +v.toFixed(1)), lakes: tiles.filter(t => t.lake.visible).map(t => [t.idx, Math.round(t.lake.position.x), Math.round(t.g.position.z + t.lake.position.z), Math.round(t.lake.scale.x), Math.round(t.lake.scale.z)]), roads: tiles.map(t => t.idx + ':' + (t.g.children[0].visible ? 1 : 0) + ':' + Math.round(t.g.position.z)).join(' '), bad: renderer.info.programs.filter(p => p.diagnostics && !p.diagnostics.runnable).map(p => p.name), progs: renderer.info.programs.length, hdri: HDRI.on || 'yok', hd: window.__hdr, fog: scene.fog.color.toArray().map(v => +v.toFixed(2)), fsc: Array.from(FOGU.fogSunCol.value).map(v => +v.toFixed(2)), god: godPass ? +godPass.uniforms.strength.value.toFixed(2) : -1, blur: +POST.blur.toFixed(2), errs: window.__errs };
     document.title = 'TEST ' + JSON.stringify(out);
     const ta = document.createElement('textarea'); ta.id = 'shotdata'; ta.textContent = renderer.domElement.toDataURL('image/jpeg', 0.85); document.body.appendChild(ta);
     $('log').textContent += 'TEST ' + JSON.stringify(out) + '\n'; TESTDONE = true;
